@@ -816,11 +816,13 @@ impl Inventory {
             } else if is_user_glob(&relative) {
                 self.user_files += 1;
                 if relative.starts_with("port/src/") {
-                    let bytes = fs::read(entry.path())?;
-                    self.port_sources.push((
-                        PathBuf::from(&shown),
-                        String::from_utf8_lossy(&bytes).into_owned(),
-                    ));
+                    match String::from_utf8(fs::read(entry.path())?) {
+                        Ok(text) => self.port_sources.push((PathBuf::from(&shown), text)),
+                        Err(error) => self.problems.push(format!(
+                            "{shown}: not valid UTF-8 (at byte {})",
+                            error.utf8_error().valid_up_to()
+                        )),
+                    }
                 }
             } else {
                 self.others.push((relative, fs::read(entry.path())?));
@@ -1462,5 +1464,37 @@ mod tests {
         }
         assert!(!check.detail.contains("Max.antt"), "{}", check.detail);
         assert!(!check.detail.contains(".DS_Store"), "{}", check.detail);
+    }
+
+    #[test]
+    fn port_sources_must_be_valid_utf8() {
+        let project = accepted();
+        let manifest = Manifest::load(project.path()).unwrap();
+        let extra = Path::new("rattle/port/src/extra.rt");
+        // The check, and the file's text as the literal scan would see it.
+        let read = |bytes: &[u8]| {
+            fs::write(project.path().join(extra), bytes).unwrap();
+            let inventory = Inventory::read(&project.path().join(WORKSPACE_DIR));
+            let check = check_sources(project.path(), &manifest, &inventory, &[]);
+            let sources = inventory.unwrap().port_sources;
+            let source = sources.into_iter().find(|(path, _)| path == extra);
+            (check, source.map(|(_, text)| text))
+        };
+
+        let valid = "// café\npub fn unused() {}\n";
+        let (check, text) = read(valid.as_bytes());
+        assert_eq!(check.status, Status::Pass, "{}", check.detail);
+        assert_eq!(text.as_deref(), Some(valid));
+
+        let (check, text) = read(b"// caf\xe9\npub fn unused() {}\n");
+        assert_eq!(check.status, Status::Fail);
+        assert!(
+            check
+                .detail
+                .contains("rattle/port/src/extra.rt: not valid UTF-8 (at byte 6)"),
+            "{}",
+            check.detail
+        );
+        assert_eq!(text, None);
     }
 }
