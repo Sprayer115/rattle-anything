@@ -359,20 +359,34 @@ impl Toolchain for Local {
                 WorkerUnavailable(format!("Rattle module missing at {}", root.display())).into(),
             );
         }
-        let stage = TempDir::new_in(self.config.workdir.as_deref())?;
+        let workdir = self
+            .config
+            .workdir
+            .clone()
+            .unwrap_or_else(std::env::temp_dir);
+        let unusable = |error: anyhow::Error| {
+            WorkerUnavailable(format!(
+                "cannot use the workdir {}: {error:#}",
+                workdir.display()
+            ))
+        };
+        let stage = TempDir::new_in(Some(&workdir)).map_err(unusable)?;
         snapshot(workspace, &stage.path.join("source"), root)?;
         let output = stage.path.join("build");
-        fs::create_dir(&output)?;
+        fs::create_dir(&output)
+            .with_context(|| format!("creating {}", output.display()))
+            .map_err(unusable)?;
         let shared = self.config.workdir.is_none();
         let parent = stage.path.parent().expect("stage directory has a parent");
-        let disk_cache = private_dir(&stage.path, parent, DISK_CACHE, shared)?;
-        let dev_state = private_dir(&stage.path, parent, DEV_STATE, shared)?;
+        let disk_cache = private_dir(&stage.path, parent, DISK_CACHE, shared).map_err(unusable)?;
+        let dev_state = private_dir(&stage.path, parent, DEV_STATE, shared).map_err(unusable)?;
         let dev_state = private_dir(
             &stage.path,
             &dev_state,
             &format!("dev-{}", project_slug(workspace)),
             false,
-        )?;
+        )
+        .map_err(unusable)?;
         Ok(Box::new(LocalStage {
             stage,
             output,
