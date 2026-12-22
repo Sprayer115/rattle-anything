@@ -126,6 +126,10 @@ impl ProveReport {
 
 /// Implements the `prove` subcommand.
 pub fn run(g: &Global, a: &ProveArgs) -> Result<i32> {
+    run_to(g, a, &mut io::stdout().lock())
+}
+
+fn run_to(g: &Global, a: &ProveArgs, output: &mut impl Write) -> Result<i32> {
     let dir = g
         .dir
         .as_deref()
@@ -133,40 +137,36 @@ pub fn run(g: &Global, a: &ProveArgs) -> Result<i32> {
         .unwrap_or_else(|| PathBuf::from("."));
 
     if let Err(err) = Manifest::load(&dir) {
-        eprintln!("error: {err:#}");
-        return Ok(EXIT_USAGE);
+        return write_error(output, g.json, EXIT_USAGE, &format!("{err:#}"));
     }
 
     if let Some(only) = &a.only
         && let Err(err) = validate_only_prefix(only)
     {
-        eprintln!("error: {err:#}");
-        return Ok(EXIT_USAGE);
+        return write_error(output, g.json, EXIT_USAGE, &format!("{err:#}"));
     }
 
     let workspace = dir.join(WORKSPACE_DIR);
     if !workspace.is_dir() {
-        eprintln!(
-            "error: {} not found; run `rattle-anything scaffold` first",
-            workspace.display()
+        return write_error(
+            output,
+            g.json,
+            EXIT_USAGE,
+            &format!(
+                "{} not found; run `rattle-anything scaffold` first",
+                workspace.display()
+            ),
         );
-        return Ok(EXIT_USAGE);
     }
 
     let resolved = match load_worker(&dir, g.worker.as_deref()) {
         Ok(worker) => worker,
-        Err(err) => {
-            eprintln!("error: {err:#}");
-            return Ok(EXIT_USAGE);
-        }
+        Err(err) => return write_error(output, g.json, EXIT_USAGE, &format!("{err:#}")),
     };
 
     let toolchain = match toolchain::for_worker(&resolved.config) {
         Ok(tc) => tc,
-        Err(err) => {
-            eprintln!("error: {err:#}");
-            return Ok(EXIT_USAGE);
-        }
+        Err(err) => return write_error(output, g.json, EXIT_USAGE, &format!("{err:#}")),
     };
 
     // A full proved build's pin is configuration: checked before anything is staged.
@@ -174,27 +174,40 @@ pub fn run(g: &Global, a: &ProveArgs) -> Result<i32> {
         && resolved.config.kind != WorkerKind::Fake
         && let Err(err) = resolved.config.proof_pin()
     {
-        eprintln!("error: {err:#}");
-        return Ok(EXIT_USAGE);
+        return write_error(output, g.json, EXIT_USAGE, &format!("{err:#}"));
     }
 
     let worker_display = resolved.to_string();
     match prove_with_toolchain(&dir, resolved.config.kind, &worker_display, &*toolchain, a) {
         Ok((report, exit_code)) => {
             report
-                .write(io::stdout().lock(), g.json)
+                .write(&mut *output, g.json)
                 .context("writing prove report")?;
             Ok(exit_code)
         }
         Err(err) => {
-            eprintln!("error: {err:#}");
-            if is_worker_unavailable(&err) {
-                Ok(EXIT_WORKER)
+            let code = if is_worker_unavailable(&err) {
+                EXIT_WORKER
             } else {
-                Ok(EXIT_FAIL)
-            }
+                EXIT_FAIL
+            };
+            write_error(output, g.json, code, &format!("{err:#}"))
         }
     }
+}
+
+fn write_error(output: &mut impl Write, json: bool, code: i32, message: &str) -> Result<i32> {
+    if json {
+        writeln!(
+            output,
+            "{}",
+            serde_json::json!({ "error": message, "honesty": [NOT_PROVED] })
+        )?;
+    } else {
+        eprintln!("error: {message}");
+        writeln!(output, "{NOT_PROVED}")?;
+    }
+    Ok(code)
 }
 
 /// Runs `prove` against an explicit [`Toolchain`] implementation.
@@ -1285,6 +1298,105 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(dispatch(&cli).unwrap(), EXIT_USAGE);
+    }
+
+    #[test]
+    fn errors_write_one_json_object_or_the_honesty_line() {
+        fn check(dir: &Path, worker: Option<&str>, only: Option<&str>, code: i32, text: &str) {
+            for json in [false, true] {
+                let global = Global {
+                    dir: Some(dir.to_path_buf()),
+                    worker: worker.map(str::to_owned),
+                    json,
+                };
+                let args = ProveArgs {
+                    only: only.map(str::to_owned),
+                };
+                let mut output = Vec::new();
+                assert_eq!(run_to(&global, &args, &mut output).unwrap(), code);
+                if json {
+                    let data: serde_json::Value = serde_json::from_slice(&output).unwrap();
+                    let object = data.as_object().unwrap();
+                    assert_eq!(object.len(), 2, "{text}: {data}");
+                    assert_eq!(object["honesty"], serde_json::json!([NOT_PROVED]));
+                    assert!(
+                        object["error"].as_str().unwrap().contains(text),
+                        "{text}: {data}"
+                    );
+                } else {
+                    assert_eq!(output, format!("{NOT_PROVED}\n").as_bytes(), "{text}");
+                }
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        check(dir, None, None, EXIT_USAGE, "no rattle-anything.toml");
+        copy_dir_all(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/max"),
+            dir,
+        );
+        fs::remove_dir_all(dir.join(WORKSPACE_DIR)).unwrap();
+        check(
+            dir,
+            Some("fake"),
+            None,
+            EXIT_USAGE,
+            "run `rattle-anything scaffold` first",
+        );
+        let global = Global {
+            dir: Some(dir.to_path_buf()),
+            worker: None,
+            json: false,
+        };
+        assert_eq!(
+            scaffold::run(&global, &ScaffoldArgs { force: false }).unwrap(),
+            EXIT_PASS
+        );
+        check(
+            dir,
+            Some("fake"),
+            Some("bad-prefix!"),
+            EXIT_USAGE,
+            "invalid --only prefix \"bad-prefix!\"",
+        );
+        check(
+            dir,
+            Some("unknown"),
+            None,
+            EXIT_USAGE,
+            "unknown worker \"unknown\"",
+        );
+        let manifest_path = dir.join(crate::manifest::MANIFEST_FILE);
+        let mut manifest = fs::read_to_string(&manifest_path).unwrap();
+        manifest.push_str("\n[workers.unpinned]\nkind = \"local\"\nrattle_root = \"/nonexistent/rattle-root\"\n\n[workers.unavailable]\nkind = \"local\"\nrattle_root = \"/nonexistent/rattle-root\"\nrattle_rev = \"0123456789abcdef0123456789abcdef01234567\"\n");
+        fs::write(&manifest_path, manifest).unwrap();
+        check(
+            dir,
+            Some("unpinned"),
+            None,
+            EXIT_USAGE,
+            "a proved build needs rattle_rev",
+        );
+        check(
+            dir,
+            Some("unavailable"),
+            None,
+            EXIT_WORKER,
+            "Rattle module missing at /nonexistent/rattle-root",
+        );
+        fs::write(
+            dir.join(WORKSPACE_DIR).join(scaffold::PORT_LIB),
+            "pub fn max(x: u8, y: u8) -> u8\n    requires { x ≡ x\n{\n    x\n}\n",
+        )
+        .unwrap();
+        check(
+            dir,
+            Some("fake"),
+            None,
+            EXIT_FAIL,
+            "fake toolchain cannot read port/src/lib.rt: line 2: unclosed delimiter `{`",
+        );
     }
 
     #[test]
