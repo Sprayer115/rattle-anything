@@ -30,7 +30,7 @@ An `ensures` template must hold for every recorded `ok` case. Error cases are us
 | Maximum, minimum | `ensures { result ≡ max x y }`, `ensures { result ≡ min x (min y z) }` | `max_x_y`, `min_x_y_z` | For each pair of integer parameters, and for all three |
 | Bound by a parameter | `ensures { x ≤ result }`, `ensures { result ≤ x }` | `x_le_result`, `result_le_x` | The parameter is never above, or never below, the result |
 | Constant bound | `ensures { result ≤ 10 }`, `ensures { 1 ≤ result }` | `result_le_10`, `result_ge_1` | The results vary, and their largest or smallest value is not already the limit of the type |
-| Clamp | `ensures { result ≡ min x 100 }`, `ensures { result ≡ max x 5 }` | `min_x_100`, `max_x_5` | The parameter has the type of the result, and capping it at the largest result, or raising it to the smallest, gives every result |
+| Clamp | `ensures { result ≡ min x 100 }`, `ensures { result ≡ max x 5 }`, `ensures { result ≡ min (max x 5) 100 }` | `min_x_100`, `max_x_5`, `clamp_x_5_100` | The parameter has the type of the result, and capping it at the largest result, raising it to the smallest, or clamping it to both (when both ends are hit) gives every result |
 | One of the parameters | `ensures { result ≡ x ⊎ result ≡ y }` | `either_x_y`, `either_x_y_z` | The result always equals one of them. Three parameters are tried only when no pair fits |
 
 Maxima, bounds and clamps are for unsigned integers. A function that returns `bool` can get a `requires`, a constant, a projection or "one of the parameters". If two clauses would get the same id, the second ends in `_2`.

@@ -555,7 +555,7 @@ pub fn infer_candidates(sig: &Sig, cases: &[Case]) -> Vec<Clause> {
                 ));
             }
 
-            // 7. Clamps. A non-projection must hit its cap (hi) or floor (lo).
+            // 7. Clamps. A non-projection must hit its cap (hi), floor (lo), or both.
             // Since results vary, a matching clamp also returns the parameter.
             for &i in &nat_indices {
                 let param = &params[i];
@@ -567,19 +567,46 @@ pub fn infer_candidates(sig: &Sig, cases: &[Case]) -> Vec<Clause> {
                         as_uint(args[i]).is_some_and(|p| *res == Value::UInt(clamp(p, c)))
                     })
                 };
-                let (op, c) = if hi < type_max && matches_clamp(hi, u64::min) {
-                    ("min", hi)
+                if hi < type_max && matches_clamp(hi, u64::min) {
+                    out.push(Clause::candidate(
+                        format!("min_{}_{hi}", param.name),
+                        ClauseKind::Ensures,
+                        format!("result ≡ min {} {hi}", param.name),
+                        ok_support,
+                    ));
                 } else if lo > 0 && matches_clamp(lo, u64::max) {
-                    ("max", lo)
-                } else {
-                    continue;
-                };
-                out.push(Clause::candidate(
-                    format!("{op}_{}_{c}", param.name),
-                    ClauseKind::Ensures,
-                    format!("result ≡ {op} {} {c}", param.name),
-                    ok_support,
-                ));
+                    out.push(Clause::candidate(
+                        format!("max_{}_{lo}", param.name),
+                        ClauseKind::Ensures,
+                        format!("result ≡ max {} {lo}", param.name),
+                        ok_support,
+                    ));
+                } else if lo > 0 && hi < type_max {
+                    let mut raised = false;
+                    let mut lowered = false;
+                    let matches_both = ok_cases.iter().all(|(args, res)| {
+                        as_uint(args[i]).is_some_and(|p| {
+                            if *res != Value::UInt(p.clamp(lo, hi)) {
+                                return false;
+                            }
+                            if p < lo {
+                                raised = true;
+                            }
+                            if p > hi {
+                                lowered = true;
+                            }
+                            true
+                        })
+                    });
+                    if matches_both && raised && lowered {
+                        out.push(Clause::candidate(
+                            format!("clamp_{}_{lo}_{hi}", param.name),
+                            ClauseKind::Ensures,
+                            format!("result ≡ min (max {} {lo}) {hi}", param.name),
+                            ok_support,
+                        ));
+                    }
+                }
             }
         }
     }
@@ -1846,6 +1873,36 @@ mod tests {
         };
         check("min_x_100", "result ≡ min x 100", |x| x.min(100));
         check("max_x_10", "result ≡ max x 10", |x| x.max(10));
+        check("clamp_x_10_100", "result ≡ min (max x 10) 100", |x| {
+            x.clamp(10, 100)
+        });
+
+        // One-sided clamps must not also emit a two-sided clamp clause, even on a
+        // sample whose observed extrema are both strictly inside the type range.
+        for f in [|x: u64| x.min(100), |x: u64| x.max(10)] {
+            let exhaustive: Vec<_> = (0..=255)
+                .map(|x| ok_case("clamp", vec![Value::UInt(x)], Value::UInt(f(x))))
+                .collect();
+            let clauses = infer_candidates(&sig, &exhaustive);
+            assert!(
+                clauses.iter().all(|c| !c.id.starts_with("clamp_")),
+                "unexpected two-sided clamp for one-sided function: {clauses:?}"
+            );
+        }
+        let sampled_one_sided: Vec<_> = [10u64, 50, 150]
+            .into_iter()
+            .map(|x| ok_case("clamp", vec![Value::UInt(x)], Value::UInt(x.min(100))))
+            .collect();
+        let sampled_clauses = infer_candidates(&sig, &sampled_one_sided);
+        assert!(
+            sampled_clauses
+                .iter()
+                .any(|c| c.id == "min_x_100" && c.text() == "result ≡ min x 100")
+        );
+        assert!(
+            sampled_clauses.iter().all(|c| !c.id.starts_with("clamp_")),
+            "unexpected two-sided clamp when floor was never hit: {sampled_clauses:?}"
+        );
     }
 
     #[test]
@@ -1861,11 +1918,40 @@ mod tests {
             ),
         ];
         let clauses = infer_candidates(&sig, &cases);
-        for id in ["min_x_100", "max_x_1", "min_y_100"] {
+        for id in [
+            "min_x_100",
+            "max_x_1",
+            "min_y_100",
+            "clamp_x_1_100",
+            "clamp_y_1_100",
+        ] {
             assert!(clauses.iter().all(|c| c.id != id), "unexpected clamp {id}");
         }
         verify_sound_against_cases(&sig, &cases, &clauses).unwrap();
         assert_eq!(compute_pinning(&sig, &cases, &clauses).pinned, 2);
+
+        // Two-sided clamp must also skip wider parameters even when both ends are hit.
+        let wider_cases = vec![
+            ok_case("f", vec![Value::UInt(5), Value::UInt(5)], Value::UInt(10)),
+            ok_case("f", vec![Value::UInt(50), Value::UInt(50)], Value::UInt(50)),
+            ok_case(
+                "f",
+                vec![Value::UInt(200), Value::UInt(300)],
+                Value::UInt(100),
+            ),
+        ];
+        let wider_clauses = infer_candidates(&sig, &wider_cases);
+        assert!(
+            wider_clauses
+                .iter()
+                .any(|c| c.id == "clamp_x_10_100" && c.text() == "result ≡ min (max x 10) 100")
+        );
+        assert!(wider_clauses.iter().all(|c| c.id != "clamp_y_10_100"));
+        verify_sound_against_cases(&sig, &wider_cases, &wider_clauses).unwrap();
+        assert_eq!(
+            compute_pinning(&sig, &wider_cases, &wider_clauses).pinned,
+            3
+        );
     }
 
     #[test]
