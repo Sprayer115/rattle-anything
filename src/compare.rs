@@ -368,7 +368,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::cli::{Cli, Command, RecordArgs, ScaffoldArgs};
+    use crate::cli::{Cli, Command, RecordArgs, ScaffoldArgs, dispatch};
     use crate::manifest::{Checked, MANIFEST_FILE};
     use crate::model::{
         CONTRACTS_FILE, Clause, ClauseKind, ContractSet, ScalarType, Value as Scalar,
@@ -626,6 +626,109 @@ mod tests {
         let (code, output) = invoke(temp.path(), &["--worker", "unavailable", "--json"]);
         assert_eq!(code, EXIT_WORKER, "{output}");
         assert!(output.contains("Rattle module missing"));
+    }
+
+    fn empty_rattle_root(dir: &Path) -> PathBuf {
+        let root = dir.join("rattle-root");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("MODULE.bazel"), "").unwrap();
+        root
+    }
+
+    fn set_local_worker(dir: &Path, base: &str, root: &Path, workdir: &Path) {
+        fs::write(
+            dir.join(MANIFEST_FILE),
+            format!(
+                "{base}\n[workers.box]\nkind = 'local'\nrattle_root = '{}'\nworkdir = '{}'\n",
+                root.display(),
+                workdir.display()
+            ),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn an_unusable_local_workdir_exits_three() {
+        let temp = prepare("max");
+        let root = empty_rattle_root(temp.path());
+        let base = fs::read_to_string(temp.path().join(MANIFEST_FILE)).unwrap();
+
+        let missing = temp.path().join("missing-work");
+        let file = temp.path().join("work-file");
+        fs::write(&file, "").unwrap();
+        let mut workdirs = vec![missing, file];
+        if cfg!(unix) {
+            for name in ["rattle-anything-disk-cache", "rattle-anything-dev-state"] {
+                let workdir = temp.path().join(format!("{name}-work"));
+                fs::create_dir(&workdir).unwrap();
+                fs::write(workdir.join(name), "").unwrap();
+                workdirs.push(workdir);
+            }
+        }
+        for workdir in workdirs {
+            set_local_worker(temp.path(), &base, &root, &workdir);
+            let (code, output) = invoke(temp.path(), &["--worker", "box", "--json"]);
+            assert_eq!(code, EXIT_WORKER, "{}: {output}", workdir.display());
+            let data: Value = serde_json::from_str(&output).unwrap();
+            assert!(
+                data["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains(&format!("cannot use the workdir {}", workdir.display())),
+                "{output}"
+            );
+            assert!(data.get("behavior").is_none(), "{output}");
+        }
+    }
+
+    #[test]
+    fn an_unusable_workdir_exits_three_through_every_command() {
+        let project = Project::max().unwrap();
+        project.accept().unwrap();
+        let root = empty_rattle_root(project.path());
+        let workdir = project.path().join("missing-work");
+        let base = fs::read_to_string(project.path().join(MANIFEST_FILE)).unwrap();
+        set_local_worker(project.path(), &base, &root, &workdir);
+        let dir = project.path().to_str().unwrap();
+        for command in [
+            &["compare"][..],
+            &["prove", "--only", "port"],
+            &["gate", "--simulated", "--held-out", "4"],
+        ] {
+            let cli = Cli::try_parse_from(
+                ["rattle-anything", "-C", dir, "--worker", "box"]
+                    .iter()
+                    .chain(command),
+            )
+            .unwrap();
+            assert_eq!(dispatch(&cli).unwrap(), EXIT_WORKER, "{command:?}");
+        }
+    }
+
+    #[test]
+    fn a_snapshot_error_in_a_usable_local_workdir_still_exits_one() {
+        let temp = prepare("max");
+        let root = empty_rattle_root(temp.path());
+        let workdir = temp.path().join("work");
+        fs::create_dir(&workdir).unwrap();
+        fs::write(
+            temp.path().join(WORKSPACE_DIR).join("MODULE.bazel"),
+            "module(name = 'edited')\n",
+        )
+        .unwrap();
+        let base = fs::read_to_string(temp.path().join(MANIFEST_FILE)).unwrap();
+        set_local_worker(temp.path(), &base, &root, &workdir);
+        let (code, output) = invoke(temp.path(), &["--worker", "box", "--json"]);
+        assert_eq!(code, EXIT_FAIL, "{output}");
+        let data: Value = serde_json::from_str(&output).unwrap();
+        assert!(
+            data["error"]
+                .as_str()
+                .unwrap()
+                .contains("differs from the generated workspace"),
+            "{output}"
+        );
+        assert_eq!(data["behavior"], "fail");
     }
 
     #[test]
