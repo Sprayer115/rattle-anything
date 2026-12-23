@@ -90,6 +90,47 @@ fn missing_project_files_name_the_previous_step() {
     );
 }
 
+#[test]
+fn prove_errors_end_with_the_honesty_line() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path();
+    let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/max");
+    fs::copy(
+        example.join("rattle-anything.toml"),
+        project.join("rattle-anything.toml"),
+    )
+    .unwrap();
+    let message = format!(
+        "{} not found; run `rattle-anything scaffold` first",
+        project.join("rattle").display()
+    );
+    for json in [false, true] {
+        let mut command = cargo_bin_cmd!("rattle-anything");
+        command.arg("-C").arg(project).args(["--worker", "fake"]);
+        if json {
+            command.arg("--json");
+        }
+        let output = command.arg("prove").output().unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        if json {
+            assert!(stderr.is_empty(), "{stderr}");
+            let error: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+            assert_eq!(
+                error,
+                serde_json::json!({
+                    "error": message,
+                    "honesty": ["not proved: equivalence with the original"],
+                })
+            );
+        } else {
+            assert_eq!(stdout, "not proved: equivalence with the original\n");
+            assert_eq!(stderr, format!("error: {message}\n"));
+        }
+    }
+}
+
 fn pipeline(name: &str) {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let temp = tempfile::tempdir().unwrap();
