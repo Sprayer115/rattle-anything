@@ -119,6 +119,9 @@ pub struct CompareArgs {
     /// Replay one case by its 1-based line number in cases.jsonl.
     #[arg(long, value_name = "N")]
     pub case: Option<u64>,
+    /// Print up to N mismatches.
+    #[arg(long, value_name = "N", default_value_t = 1, value_parser = clap::value_parser!(u64).range(1..))]
+    pub show: u64,
 }
 
 #[derive(Args, Debug)]
@@ -273,6 +276,9 @@ mod tests {
             panic!()
         };
         assert!(a.proved && a.case == Some(4));
+        let zero = Cli::try_parse_from(["rattle-anything", "compare", "--show", "0"]).unwrap_err();
+        assert_eq!(zero.kind(), clap::error::ErrorKind::ValueValidation);
+        assert_eq!(zero.exit_code(), EXIT_USAGE);
         let Command::Accept(a) = parse(&["accept", "a", "b", "--all"]).command else {
             panic!()
         };

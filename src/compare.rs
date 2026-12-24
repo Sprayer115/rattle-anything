@@ -132,6 +132,7 @@ fn compare(global: &Global, args: &CompareArgs, output: &mut impl Write) -> Resu
         sig: &manifest.sig,
         cases: selected,
         first_line,
+        show: usize::try_from(args.show).unwrap_or(usize::MAX),
     };
     compare_with(
         dir,
@@ -148,6 +149,8 @@ struct Comparison<'a> {
     sig: &'a Sig,
     cases: &'a [Case],
     first_line: usize,
+    /// How many mismatches to print, at least 1.
+    show: usize,
 }
 
 fn compare_with(
@@ -222,13 +225,15 @@ fn compare_with(
             );
         }
     };
-    let matched = results.iter().filter(|result| result.matches()).count();
-    let first_mismatch = results
+    let mismatches: Vec<_> = results
         .iter()
         .enumerate()
-        .find(|(_, result)| !result.matches())
-        .map(|(index, result)| (args.first_line + index, result));
-    report.behavior = if first_mismatch.is_none() {
+        .filter(|(_, result)| !result.matches())
+        .map(|(index, result)| (args.first_line + index, result))
+        .collect();
+    let matched = results.len() - mismatches.len();
+    let shown = &mismatches[..mismatches.len().min(args.show)];
+    report.behavior = if mismatches.is_empty() {
         Behavior::Pass
     } else {
         Behavior::Fail
@@ -238,37 +243,33 @@ fn compare_with(
         let mut data = report_json(report)?;
         data["matched"] = json!(matched);
         data["total"] = json!(results.len());
-        if let Some((line, result)) = first_mismatch {
-            data["first_mismatch"] = json!({
-                "file": CASES_FILE,
-                "line": line,
-                "original": result.case,
-                "port": result.port,
-            });
+        if let Some((line, result)) = shown.first() {
+            data["first_mismatch"] = mismatch_json(*line, result);
+        }
+        if args.show > 1 {
+            data["mismatches"] = shown
+                .iter()
+                .map(|(line, result)| mismatch_json(*line, result))
+                .collect();
         }
         writeln!(output, "{data}")?;
     } else {
         writeln!(output, "{matched}/{} cases match", results.len())?;
-        if let Some((line, result)) = first_mismatch {
-            let case = result.case;
-            let original = match &case.outcome {
-                OriginalOutcome::Ok(value) => format!("ok {value}"),
-                OriginalOutcome::Error(error) => format!("error {error:?}"),
+        if let Some((line, result)) = shown.first() {
+            writeln!(output, "first {}", mismatch_text(*line, result))?;
+        }
+        for (line, result) in shown.iter().skip(1) {
+            writeln!(output, "{}", mismatch_text(*line, result))?;
+        }
+        // The default output only ever names the first one.
+        let hidden = mismatches.len() - shown.len();
+        if args.show > 1 && hidden > 0 {
+            let noun = if hidden == 1 {
+                "mismatch"
+            } else {
+                "mismatches"
             };
-            let port = match result.port {
-                Outcome::Ok(value) => format!("ok {value}"),
-                Outcome::Skip => "skip".into(),
-                Outcome::Abort => "abort".into(),
-                Outcome::Overflow => "overflow".into(),
-                Outcome::Timeout => "timeout".into(),
-                Outcome::Crash(signal) => format!("crash (signal {signal})"),
-            };
-            writeln!(
-                output,
-                "first mismatch at {CASES_FILE}:{line}: {}({}): original {original}, port {port}",
-                case.func,
-                wire_args(&case.args),
-            )?;
+            writeln!(output, "{hidden} more {noun} not shown")?;
         }
         report.write(output, false)?;
     }
@@ -277,6 +278,36 @@ fn compare_with(
     } else {
         EXIT_FAIL
     })
+}
+
+fn mismatch_json(line: usize, result: &CaseReplay<'_>) -> Value {
+    json!({
+        "file": CASES_FILE,
+        "line": line,
+        "original": result.case,
+        "port": result.port,
+    })
+}
+
+fn mismatch_text(line: usize, result: &CaseReplay<'_>) -> String {
+    let case = result.case;
+    let original = match &case.outcome {
+        OriginalOutcome::Ok(value) => format!("ok {value}"),
+        OriginalOutcome::Error(error) => format!("error {error:?}"),
+    };
+    let port = match result.port {
+        Outcome::Ok(value) => format!("ok {value}"),
+        Outcome::Skip => "skip".into(),
+        Outcome::Abort => "abort".into(),
+        Outcome::Overflow => "overflow".into(),
+        Outcome::Timeout => "timeout".into(),
+        Outcome::Crash(signal) => format!("crash (signal {signal})"),
+    };
+    format!(
+        "mismatch at {CASES_FILE}:{line}: {}({}): original {original}, port {port}",
+        case.func,
+        wire_args(&case.args),
+    )
 }
 
 // Whether any accepted clause exists for the proved build to prove. When one does, the
@@ -538,6 +569,107 @@ mod tests {
             data["first_mismatch"]["original"],
             json!(cases[first_wrong - 1])
         );
+    }
+
+    #[test]
+    fn show_prints_several_mismatches_and_counts_the_rest() {
+        let temp = prepare("max");
+        let cases = read_cases(&temp.path().join(CASES_FILE)).unwrap();
+        replace_port(temp.path(), "wrong");
+        let wrong: Vec<_> = cases
+            .iter()
+            .enumerate()
+            .filter(|(_, case)| case.args[0] != case.args[1])
+            .map(|(index, case)| (index + 1, case))
+            .collect();
+        let matching = cases.len() - wrong.len();
+        let line = |(number, case): &(usize, &Case)| {
+            let OriginalOutcome::Ok(original) = &case.outcome else {
+                panic!("max never fails");
+            };
+            let port = case
+                .args
+                .iter()
+                .min_by_key(|arg| arg.to_string().parse::<u8>().unwrap());
+            format!(
+                "mismatch at cases.jsonl:{number}: max({}): original ok {original}, port ok {}\n",
+                wire_args(&case.args),
+                port.unwrap()
+            )
+        };
+        let status =
+            format!("behavior: fail\nverification: simulated\n{SIMULATED}\n{NOT_PROVED}\n");
+        let head = format!("{matching}/256 cases match\nfirst {}", line(&wrong[0]));
+
+        // Without the flag nothing but the first mismatch is printed.
+        for flags in [
+            &["--worker", "fake"][..],
+            &["--worker", "fake", "--show", "1"],
+        ] {
+            let (code, output) = invoke(temp.path(), flags);
+            assert_eq!(code, EXIT_FAIL, "{output}");
+            assert_eq!(output, format!("{head}{status}"));
+        }
+
+        let (code, output) = invoke(temp.path(), &["--worker", "fake", "--show", "3"]);
+        assert_eq!(code, EXIT_FAIL, "{output}");
+        assert_eq!(
+            output,
+            format!(
+                "{head}{}{}{} more mismatches not shown\n{status}",
+                line(&wrong[1]),
+                line(&wrong[2]),
+                wrong.len() - 3
+            )
+        );
+
+        let all_but_one = (wrong.len() - 1).to_string();
+        let flags = ["--worker", "fake", "--show", &all_but_one];
+        let (_, output) = invoke(temp.path(), &flags);
+        assert!(output.contains("\n1 more mismatch not shown\n"), "{output}");
+
+        // Nothing is left out, so nothing is counted.
+        let (code, output) = invoke(temp.path(), &["--worker", "fake", "--show", "256"]);
+        assert_eq!(code, EXIT_FAIL, "{output}");
+        let rest: String = wrong[1..].iter().map(line).collect();
+        assert_eq!(output, format!("{head}{rest}{status}"));
+    }
+
+    #[test]
+    fn show_adds_a_mismatches_array_to_json() {
+        let temp = prepare("max");
+        let cases = read_cases(&temp.path().join(CASES_FILE)).unwrap();
+        let show = ["--worker", "fake", "--json", "--show", "3"];
+        let (code, output) = invoke(temp.path(), &show);
+        assert_eq!(code, EXIT_PASS, "{output}");
+        let data: Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(data["mismatches"], json!([]));
+
+        replace_port(temp.path(), "wrong");
+        let (code, default) = invoke(temp.path(), &show[..3]);
+        assert_eq!(code, EXIT_FAIL, "{default}");
+        let default: Value = serde_json::from_str(&default).unwrap();
+        assert!(default.get("mismatches").is_none(), "{default}");
+
+        let (code, output) = invoke(temp.path(), &show);
+        assert_eq!(code, EXIT_FAIL, "{output}");
+        let mut data: Value = serde_json::from_str(&output).unwrap();
+        let mismatches = data.as_object_mut().unwrap().remove("mismatches").unwrap();
+        // Apart from the array, the report is the default one.
+        assert_eq!(data, default);
+        let mismatches = mismatches.as_array().unwrap();
+        assert_eq!(mismatches.len(), 3);
+        assert_eq!(mismatches[0], data["first_mismatch"]);
+        let wrong = cases
+            .iter()
+            .enumerate()
+            .filter(|(_, case)| case.args[0] != case.args[1]);
+        for (mismatch, (index, case)) in mismatches.iter().zip(wrong) {
+            assert_eq!(mismatch["file"], CASES_FILE);
+            assert_eq!(mismatch["line"], index + 1);
+            assert_eq!(mismatch["original"], json!(case));
+            assert!(mismatch["port"]["ok"].is_number(), "{mismatch}");
+        }
     }
 
     #[test]
@@ -893,6 +1025,7 @@ mod tests {
             sig: &manifest.sig,
             cases: &cases,
             first_line: 1,
+            show: 1,
         };
         let mut output = Vec::new();
         let code = compare_with(dir, args, worker, mock, true, &mut output).unwrap();

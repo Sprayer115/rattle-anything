@@ -87,7 +87,7 @@ Global options: `-C <DIR>` (project directory), `--worker <NAME>`, `--json`. Exi
 | `init <DIR>` | Write `rattle-anything.toml` | `--lang python\|cmd`, `--file`, `--fn`, `--sig "(x: u8, y: u8) -> u8"` |
 | `record` | Write `cases.jsonl` and the lock | `--cases N` (default 256, at most 2^20), `--seed N`, `--exhaustive` |
 | `scaffold` | Generate the `rattle/` workspace | `--force` |
-| `compare` | Replay recorded cases against the port | `--proved`, `--case N` |
+| `compare` | Replay recorded cases against the port | `--proved`, `--case N`, `--show N` (mismatches to print, default 1) |
 | `infer` | Mine candidate contracts | |
 | `accept <id...>` | Install and freeze clauses | `--all` |
 | `prove` | Proved build and open goals | `--only PREFIX` (a trial) |
